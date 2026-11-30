@@ -2,8 +2,6 @@
 
 Built by [Kingsley Onoh](https://kingsleyonoh.com) · Systems Architect
 
-> **Live:** [https://ai.kingsleyonoh.com](https://ai.kingsleyonoh.com)
-
 ## The Problem
 
 Teams building AI-powered products keep solving the same infrastructure problems: retrieval that actually grounds answers in source documents, model routing that balances cost against quality, safety guardrails that run in the pipeline instead of as an afterthought, and cost tracking that prevents a runaway API bill from hitting $500 overnight. This platform is that infrastructure layer — a single API that ingests documents, retrieves context via hybrid search (vector + keyword + knowledge graph), routes to the best model for the task through OpenRouter, executes tool calls when the LLM needs them, and scores every response for faithfulness before it reaches the user.
@@ -119,7 +117,7 @@ All endpoints except `/api/health` require an `X-API-Key` header.
 ### Check system health
 
 ```bash
-curl https://ai.kingsleyonoh.com/api/health
+curl http://localhost:8000/api/health
 ```
 
 ```json
@@ -137,7 +135,7 @@ curl https://ai.kingsleyonoh.com/api/health
 ### Ingest a document
 
 ```bash
-curl -X POST https://ai.kingsleyonoh.com/api/documents \
+curl -X POST http://localhost:8000/api/documents \
   -H "X-API-Key: your-api-key" \
   -F "file=@report.pdf"
 ```
@@ -156,7 +154,7 @@ curl -X POST https://ai.kingsleyonoh.com/api/documents \
 ### Search the knowledge base
 
 ```bash
-curl -X POST https://ai.kingsleyonoh.com/api/search \
+curl -X POST http://localhost:8000/api/search \
   -H "X-API-Key: your-api-key" \
   -H "Content-Type: application/json" \
   -d '{"query": "What is retrieval-augmented generation?", "top_k": 5}'
@@ -182,7 +180,7 @@ curl -X POST https://ai.kingsleyonoh.com/api/search \
 ### Chat with RAG context
 
 ```bash
-curl -X POST https://ai.kingsleyonoh.com/api/chat/sync \
+curl -X POST http://localhost:8000/api/chat/sync \
   -H "X-API-Key: your-api-key" \
   -H "Content-Type: application/json" \
   -d '{"query": "What does the document say about system design?"}'
@@ -203,7 +201,7 @@ curl -X POST https://ai.kingsleyonoh.com/api/chat/sync \
 ### Stream a response (SSE)
 
 ```bash
-curl -N -X POST https://ai.kingsleyonoh.com/api/chat \
+curl -N -X POST http://localhost:8000/api/chat \
   -H "X-API-Key: your-api-key" \
   -H "Content-Type: application/json" \
   -d '{"query": "Explain the architecture", "model": "openai/gpt-4o"}'
