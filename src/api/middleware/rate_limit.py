@@ -22,6 +22,7 @@ from fastapi import Request, Response
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 from starlette.responses import JSONResponse
 
+from src.api.middleware.auth import is_valid_api_key
 from src.config import get_settings
 from src.db.redis import get_client
 
@@ -90,6 +91,20 @@ def _get_redis_client():
     return get_client(settings.REDIS_URL)
 
 
+def _is_valid_rate_limit_key(api_key: str) -> bool:
+    """Return True only when *api_key* is a configured valid API key.
+
+    Fails closed to IP-based bucketing if settings cannot be loaded so
+    attackers cannot bypass IP limits or flood Redis with random keys.
+    """
+    if not api_key:
+        return False
+    try:
+        return is_valid_api_key(api_key)
+    except Exception:  # noqa: BLE001
+        return False
+
+
 class RateLimitMiddleware(BaseHTTPMiddleware):
     """Fixed-window rate limiter backed by Redis ``INCR`` + ``EXPIRE``."""
 
@@ -106,7 +121,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         route_key, limit = _match_rule(method, path)
 
         api_key = (request.headers.get("X-API-Key") or "").strip()
-        if api_key:
+        if api_key and _is_valid_rate_limit_key(api_key):
             identity = f"key:{_hash_identity(api_key)}"
         else:
             client_host = request.client.host if request.client else "unknown"

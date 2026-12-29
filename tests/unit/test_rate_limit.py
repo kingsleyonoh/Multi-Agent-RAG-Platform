@@ -155,8 +155,10 @@ class TestRateLimitMiddleware:
         assert search_response.status_code == 200
 
     @pytest.mark.asyncio
-    async def test_key_isolation(self, transport):
-        """Different API keys should have independent hashed counters (no raw key leak)."""
+    async def test_key_isolation(self, transport, monkeypatch):
+        """Different valid API keys should have independent hashed counters (no raw key leak)."""
+        from src.config import get_settings
+
         seen_keys: dict[str, int] = {}
 
         async def incr_side_effect(key, *args, **kwargs):
@@ -171,16 +173,22 @@ class TestRateLimitMiddleware:
         redis_mock = _mock_redis()
         redis_mock.incr.side_effect = incr_side_effect
 
-        with patch("src.api.middleware.rate_limit._get_redis_client", return_value=redis_mock):
-            async with AsyncClient(transport=transport, base_url="http://test") as client:
-                resp_alpha = await client.get(
-                    "/api/documents",
-                    headers={"X-API-Key": "key-alpha"},
-                )
-                resp_beta = await client.get(
-                    "/api/documents",
-                    headers={"X-API-Key": "key-beta"},
-                )
+        monkeypatch.setenv("API_KEYS", "key-alpha,key-beta")
+        get_settings.cache_clear()
+        try:
+            with patch("src.api.middleware.rate_limit._get_redis_client", return_value=redis_mock):
+                async with AsyncClient(transport=transport, base_url="http://test") as client:
+                    resp_alpha = await client.get(
+                        "/api/documents",
+                        headers={"X-API-Key": "key-alpha"},
+                    )
+                    resp_beta = await client.get(
+                        "/api/documents",
+                        headers={"X-API-Key": "key-beta"},
+                    )
+        finally:
+            monkeypatch.setenv("API_KEYS", "dev-key-1")
+            get_settings.cache_clear()
 
         assert len(seen_keys) == 2
         assert resp_alpha.status_code == 429

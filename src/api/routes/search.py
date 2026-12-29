@@ -10,11 +10,12 @@ Usage::
 
 from __future__ import annotations
 
+import json
 import uuid
 
 import structlog
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.api.dependencies import get_db_session, get_settings_dep
@@ -28,6 +29,9 @@ logger = structlog.get_logger(__name__)
 
 router = APIRouter(prefix="/api", tags=["search"])
 
+_MAX_METADATA_KEYS = 50
+_MAX_METADATA_JSON_BYTES = 16 * 1024
+
 
 # ── Schemas ────────────────────────────────────────────────────
 
@@ -40,6 +44,20 @@ class SearchRequest(BaseModel):
     threshold: float = Field(default=0.7, ge=0.0, le=1.0)
     document_ids: list[uuid.UUID] | None = Field(default=None, max_length=100)
     metadata: dict | None = None
+
+    @field_validator("metadata")
+    @classmethod
+    def _validate_metadata(cls, value: dict | None) -> dict | None:
+        if value is None:
+            return None
+        if len(value) > _MAX_METADATA_KEYS:
+            raise ValueError(f"metadata cannot exceed {_MAX_METADATA_KEYS} keys")
+        encoded = json.dumps(value, default=str).encode("utf-8")
+        if len(encoded) > _MAX_METADATA_JSON_BYTES:
+            raise ValueError(
+                f"metadata payload exceeds {_MAX_METADATA_JSON_BYTES} bytes"
+            )
+        return value
 
 
 class SearchResultItem(BaseModel):

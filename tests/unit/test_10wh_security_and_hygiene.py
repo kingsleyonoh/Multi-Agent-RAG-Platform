@@ -18,11 +18,14 @@ from __future__ import annotations
 import io
 import json
 import os
+import socket
+import time
 import uuid
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
+import neo4j
 import pytest
 import respx
 from fastapi import FastAPI
@@ -266,10 +269,20 @@ class TestBoundedPayloadsAndChunker:
             r_empty = await client.post("/api/search", json={"query": ""})
             r_big_search = await client.post("/api/search", json={"query": "x" * 4001})
             r_big_chat = await client.post("/api/chat/sync", json={"query": "x" * 8001})
+            r_many_meta = await client.post(
+                "/api/search",
+                json={"query": "hello", "metadata": {f"k{i}": i for i in range(51)}},
+            )
+            r_huge_meta = await client.post(
+                "/api/search",
+                json={"query": "hello", "metadata": {"blob": "a" * (17 * 1024)}},
+            )
 
         assert r_empty.status_code == 422
         assert r_big_search.status_code == 422
         assert r_big_chat.status_code == 422
+        assert r_many_meta.status_code == 422
+        assert r_huge_meta.status_code == 422
 
     @pytest.mark.asyncio
     async def test_embed_texts_batches_large_inputs_and_does_not_retry_4xx(self):
@@ -348,6 +361,14 @@ class TestUrlExtractorSSRFAndRedirects:
             "http://postgres:5432/",
             "http://user:pass@example.com/private",
             "http://metadata.google.internal/computeMetadata/v1/",
+            "http://100.64.0.1/cgnat",
+            "http://100.100.100.200/latest/meta-data/",
+            "http://[64:ff9b::127.0.0.1]/nat64-loopback",
+            "http://[64:ff9b:1::127.0.0.1]/nat64-local",
+            "http://[::ffff:127.0.0.1]/mapped-loopback",
+            "http://[::ffff:100.100.100.200]/mapped-cgnat",
+            "http://[2002:7f00:0001::1]/sixtofour-loopback",
+            "http://[2001:0000:4136:e378:8000:63bf:3fff:fdd2]/teredo",
         ],
     )
     async def test_blocks_unsafe_and_internal_urls(self, bad_url: str):
@@ -357,6 +378,76 @@ class TestUrlExtractorSSRFAndRedirects:
             await extract(bad_url)
 
     @pytest.mark.asyncio
+    async def test_dns_resolution_failure_fails_closed(self):
+        """DNS gaierror or empty resolution list must fail closed (never pass)."""
+        from src.ingestion.extractors.url import extract, validate_public_url
+
+        with patch(
+            "src.ingestion.extractors.url.asyncio.get_running_loop",
+        ) as mock_loop_getter:
+            mock_loop = MagicMock()
+            mock_loop.getaddrinfo = AsyncMock(side_effect=socket.gaierror("NXDOMAIN"))
+            mock_loop_getter.return_value = mock_loop
+            with pytest.raises(ValueError, match="DNS resolution failed"):
+                await validate_public_url("https://nonexistent.invalid/page")
+
+        with patch(
+            "src.ingestion.extractors.url._resolve_host_ips",
+            new_callable=AsyncMock,
+            return_value=[],
+        ):
+            with pytest.raises(ValueError, match="no IP addresses"):
+                await extract("https://empty-dns.example.com/page")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "resolved_ips",
+        [
+            ["100.64.0.1"],
+            ["100.100.100.200"],
+            ["64:ff9b::127.0.0.1"],
+            ["93.184.216.34", "127.0.0.1"],
+        ],
+    )
+    async def test_blocks_hostname_resolving_to_non_global_or_mixed_ips(
+        self, resolved_ips: list[str]
+    ):
+        from src.ingestion.extractors.url import validate_public_url
+
+        with patch(
+            "src.ingestion.extractors.url._resolve_host_ips",
+            new_callable=AsyncMock,
+            return_value=resolved_ips,
+        ):
+            with pytest.raises(ValueError, match="blocked non-public IP"):
+                await validate_public_url("https://rebind.example.com/secret")
+
+    @pytest.mark.asyncio
+    async def test_pins_validated_ip_and_preserves_host_and_tls_sni(self):
+        """extract connects to the pinned IP while preserving Host header and TLS SNI."""
+        from src.ingestion.extractors.url import extract
+
+        with patch(
+            "src.ingestion.extractors.url._resolve_host_ips",
+            new_callable=AsyncMock,
+            return_value=["93.184.216.34"],
+        ), respx.mock as mock_router:
+            route = mock_router.get("https://93.184.216.34/docs?v=1").mock(
+                return_value=httpx.Response(
+                    200,
+                    text="<html><body><p>Pinned content</p></body></html>",
+                )
+            )
+            text = await extract("https://public.example.com/docs?v=1")
+
+        assert text == "Pinned content"
+        assert route.call_count == 1
+        req = route.calls[0].request
+        assert req.url.host == "93.184.216.34"
+        assert req.headers["host"] == "public.example.com"
+        assert req.extensions.get("sni_hostname") == b"public.example.com"
+
+    @pytest.mark.asyncio
     async def test_blocks_redirect_to_private_ip(self):
         """Public URL redirecting to 169.254.169.254 must be blocked."""
         from src.ingestion.extractors.url import extract
@@ -364,9 +455,9 @@ class TestUrlExtractorSSRFAndRedirects:
         with patch(
             "src.ingestion.extractors.url._resolve_host_ips",
             new_callable=AsyncMock,
-            return_value=[],
+            return_value=["93.184.216.34"],
         ), respx.mock as mock_router:
-            mock_router.get("https://public.example.com/start").mock(
+            mock_router.get("https://93.184.216.34/start").mock(
                 return_value=httpx.Response(
                     302,
                     headers={"Location": "http://169.254.169.254/latest/meta-data/"},
@@ -383,9 +474,9 @@ class TestUrlExtractorSSRFAndRedirects:
         with patch(
             "src.ingestion.extractors.url._resolve_host_ips",
             new_callable=AsyncMock,
-            return_value=[],
+            return_value=["93.184.216.34"],
         ), respx.mock as mock_router:
-            mock_router.get("https://public.example.com/loop").mock(
+            mock_router.get("https://93.184.216.34/loop").mock(
                 return_value=httpx.Response(
                     302,
                     headers={"Location": "https://public.example.com/loop"},
@@ -402,9 +493,9 @@ class TestUrlExtractorSSRFAndRedirects:
         with patch(
             "src.ingestion.extractors.url._resolve_host_ips",
             new_callable=AsyncMock,
-            return_value=[],
+            return_value=["93.184.216.34"],
         ), respx.mock as mock_router:
-            mock_router.get("https://public.example.com/huge").mock(
+            mock_router.get("https://93.184.216.34/huge").mock(
                 return_value=httpx.Response(200, text="<html>" + ("A" * 2048) + "</html>")
             )
             with pytest.raises(ValueError, match="DOCUMENT_TOO_LARGE"):
@@ -437,13 +528,13 @@ class TestAsyncOffloading:
         with patch(
             "src.ingestion.extractors.url._resolve_host_ips",
             new_callable=AsyncMock,
-            return_value=[],
+            return_value=["93.184.216.34"],
         ), patch(
             "src.ingestion.extractors.url.asyncio.to_thread",
             new_callable=AsyncMock,
             return_value="Clean text",
         ) as mock_thread, respx.mock as mock_router:
-            mock_router.get("https://public.example.com/article").mock(
+            mock_router.get("https://93.184.216.34/article").mock(
                 return_value=httpx.Response(200, text="<html><body><p>Clean text</p></body></html>")
             )
             result = await extract("https://public.example.com/article")
@@ -616,9 +707,37 @@ class TestFailClosedAuthAndCORS:
         assert resp.headers.get("cache-control") == "no-store"
 
     @pytest.mark.asyncio
-    async def test_rate_limit_normalizes_dynamic_path_ids_and_hashes_api_key(self):
+    async def test_auth_handles_non_ascii_api_key_without_type_error(self):
+        """Non-ASCII X-API-Key header returns 403 INVALID_API_KEY instead of 500 TypeError."""
+        from fastapi import Depends
+        from src.api.middleware.auth import is_valid_api_key, require_api_key
+
+        app = FastAPI()
+
+        @app.get("/secret")
+        async def secret(_auth: dict = Depends(require_api_key)):
+            return {"ok": True}
+
+        # Direct helper check with non-ASCII str
+        assert is_valid_api_key("caf\xe9") is False
+
+        # HTTP check with raw latin-1 header bytes (Starlette decodes headers as latin-1 -> "café")
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            resp = await client.get(
+                "/secret",
+                headers=[(b"x-api-key", "caf\xe9".encode("latin-1"))],
+            )
+
+        assert resp.status_code == 403
+        assert resp.json()["detail"]["error"]["code"] == "INVALID_API_KEY"
+
+    @pytest.mark.asyncio
+    async def test_rate_limit_normalizes_dynamic_path_ids_and_hashes_api_key(self, monkeypatch):
         """Distinct document UUIDs share the same normalized rate-limit bucket."""
         from src.api.middleware.rate_limit import RateLimitMiddleware
+        from src.config import get_settings
 
         app = FastAPI()
         app.add_middleware(RateLimitMiddleware)
@@ -638,23 +757,64 @@ class TestFailClosedAuthAndCORS:
         mock_redis.ttl = AsyncMock(return_value=60)
         mock_redis.expire = AsyncMock(return_value=True)
 
+        monkeypatch.setenv("API_KEYS", "super-secret-api-key")
+        get_settings.cache_clear()
+        try:
+            with patch("src.api.middleware.rate_limit._get_redis_client", return_value=mock_redis):
+                async with AsyncClient(
+                    transport=ASGITransport(app=app), base_url="http://test"
+                ) as client:
+                    await client.delete(
+                        f"/api/documents/{uuid.uuid4()}",
+                        headers={"X-API-Key": "super-secret-api-key"},
+                    )
+                    await client.delete(
+                        f"/api/documents/{uuid.uuid4()}",
+                        headers={"X-API-Key": "super-secret-api-key"},
+                    )
+        finally:
+            monkeypatch.setenv("API_KEYS", "dev-key-1")
+            get_settings.cache_clear()
+
+        assert len(keys_used) == 2
+        assert keys_used[0] == keys_used[1]
+        assert keys_used[0].startswith("ratelimit:key:")
+        assert "super-secret-api-key" not in keys_used[0]
+        assert "DELETE:/api/documents/:id" in keys_used[0]
+
+    @pytest.mark.asyncio
+    async def test_rate_limit_buckets_unauthenticated_fake_api_keys_by_ip(self):
+        """Random/invalid X-API-Key values must bucket by client IP, not create per-key buckets."""
+        from src.api.middleware.rate_limit import RateLimitMiddleware
+
+        app = FastAPI()
+        app.add_middleware(RateLimitMiddleware)
+
+        @app.get("/api/documents")
+        async def list_docs():
+            return {"items": []}
+
+        keys_used: list[str] = []
+        mock_redis = AsyncMock()
+
+        async def _incr(key: str):
+            keys_used.append(key)
+            return len(keys_used)
+
+        mock_redis.incr = AsyncMock(side_effect=_incr)
+        mock_redis.ttl = AsyncMock(return_value=60)
+        mock_redis.expire = AsyncMock(return_value=True)
+
         with patch("src.api.middleware.rate_limit._get_redis_client", return_value=mock_redis):
             async with AsyncClient(
                 transport=ASGITransport(app=app), base_url="http://test"
             ) as client:
-                await client.delete(
-                    f"/api/documents/{uuid.uuid4()}",
-                    headers={"X-API-Key": "super-secret-api-key"},
-                )
-                await client.delete(
-                    f"/api/documents/{uuid.uuid4()}",
-                    headers={"X-API-Key": "super-secret-api-key"},
-                )
+                await client.get("/api/documents", headers={"X-API-Key": "fake-attacker-key-1"})
+                await client.get("/api/documents", headers={"X-API-Key": "fake-attacker-key-2"})
 
         assert len(keys_used) == 2
         assert keys_used[0] == keys_used[1]
-        assert "super-secret-api-key" not in keys_used[0]
-        assert "DELETE:/api/documents/:id" in keys_used[0]
+        assert keys_used[0].startswith("ratelimit:ip:")
 
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -666,20 +826,34 @@ class TestSecretAndErrorSanitization:
     """Verify credentials and secrets are scrubbed from errors, health, and logs."""
 
     def test_sanitize_text_scrubs_urls_tokens_and_keys(self):
-        from src.lib.sanitize import sanitize_text
+        from src.lib.sanitize import _sanitize_value, sanitize_text
 
         raw = (
             "Failed connecting to postgresql+asyncpg://admin:SuperSecret99@db.internal:5432/prod "
+            "and postgresql+psycopg2://user:pa@ss@db2.internal:5432/prod "
             "with Authorization: Bearer eyJhbGciOi.payload.sig and sk-or-v1-abcdef123456 "
-            "and redis://:RedisPass123@cache:6379/0"
+            "and redis://:RedisPass123@cache:6379/0 "
+            'and payload {"api_key": "json-secret-token", "password": "json-pass"}'
         )
         cleaned = sanitize_text(raw)
         assert "SuperSecret99" not in cleaned
+        assert "pa@ss" not in cleaned
         assert "eyJhbGciOi" not in cleaned
         assert "sk-or-v1-abcdef123456" not in cleaned
         assert "RedisPass123" not in cleaned
+        assert "json-secret-token" not in cleaned
+        assert "json-pass" not in cleaned
         assert "postgresql+asyncpg://***:***@" in cleaned
+        assert "postgresql+psycopg2://***:***@db2.internal:5432/prod" in cleaned
         assert "redis://***:***@" in cleaned
+        assert '"api_key": "[REDACTED]"' in cleaned
+
+        # Deeply nested structures past max recursion depth must not leak raw secrets
+        deep: dict = {"secret_leaf": "postgresql+psycopg2://u:DeepPass@host/db"}
+        for _ in range(10):
+            deep = {"nested": deep}
+        scrubbed = _sanitize_value(deep)
+        assert "DeepPass" not in json.dumps(scrubbed)
 
     def test_logger_scrubs_sensitive_fields_and_secrets(self):
         from src.lib.logger import get_logger, setup_logging
@@ -769,6 +943,27 @@ class TestToolAndTemplateHardening:
         with pytest.raises(ValueError, match="exponent"):
             await calculate(expression="9 ** 999")
 
+        # Chained exponentiation DoS PoCs must fail immediately (< 50ms)
+        for chained_expr in [
+            "((10**100)**10)**10",
+            "(((((10**100)**10)**10)**10)**10)**10",
+            "(10**100)**-10",
+            "0.0001 ** -100",
+        ]:
+            start = time.perf_counter()
+            with pytest.raises(ValueError, match="exponent|bounds"):
+                await calculate(expression=chained_expr)
+            elapsed_ms = (time.perf_counter() - start) * 1000
+            assert elapsed_ms < 50, f"{chained_expr} took {elapsed_ms:.1f}ms"
+
+        # Chained multiplication DoS must also be rejected immediately
+        with pytest.raises(ValueError, match="multiplication|bounds"):
+            await calculate(expression="(10**100) * (10**100) * (10**100) * (10**100)")
+
+        # Left shift must remain disallowed
+        with pytest.raises(ValueError, match="Unsafe operator"):
+            await calculate(expression="1 << 10000")
+
         with pytest.raises(ValueError, match="complexity"):
             await calculate(expression=" + ".join(["1"] * 40))
 
@@ -777,16 +972,62 @@ class TestToolAndTemplateHardening:
 
     @pytest.mark.asyncio
     async def test_query_graph_blocks_call_and_load_csv(self):
-        from src.agents.tools.query_graph import query_graph
+        from src.agents.tools import query_graph as qg
 
         for dangerous in [
             "CALL dbms.components()",
+            "CALL apoc.load.json('http://169.254.169.254/') YIELD value RETURN value",
             "LOAD CSV FROM 'http://169.254.169.254/latest/meta-data/' AS row RETURN row",
+            "LOAD/*bypass*/CSV FROM 'http://169.254.169.254/' AS row RETURN row",
+            "MATCH (n) // line comment\n DELETE n",
+            "SHOW DATABASES",
+            "GRANT ALL ON DBMS TO attacker",
+            "DENY READ ON GRAPH * TO reader",
+            "REVOKE ALL ON DBMS FROM reader",
+            "ALTER DATABASE neo4j SET ACCESS READ WRITE",
+            "START DATABASE neo4j",
+            "STOP DATABASE neo4j",
+            "TERMINATE TRANSACTION 'neo4j-tx-1'",
             "DROP INDEX foo",
             "MATCH (n) FOREACH (x IN [1] | SET n.p = x)",
+            "MATCH (n) RETURN n; DELETE n",
         ]:
             with pytest.raises(ValueError, match="read-only"):
-                await query_graph(cypher=dangerous)
+                await qg.query_graph(cypher=dangerous)
+
+        # String literal containing 'https://' must NOT be rejected as a '//' comment,
+        # and execution must use Neo4j READ_ACCESS + session.execute_read().
+        mock_result = AsyncMock()
+        mock_result.data = AsyncMock(return_value=[{"title": "Doc"}])
+        mock_tx = AsyncMock()
+        mock_tx.run = AsyncMock(return_value=mock_result)
+
+        async def _exec_read(fn):
+            return await fn(mock_tx)
+
+        mock_session = AsyncMock()
+        mock_session.execute_read = AsyncMock(side_effect=_exec_read)
+        mock_ctx = AsyncMock()
+        mock_ctx.__aenter__ = AsyncMock(return_value=mock_session)
+        mock_ctx.__aexit__ = AsyncMock(return_value=False)
+
+        mock_driver = MagicMock()
+        mock_driver.session = MagicMock(return_value=mock_ctx)
+
+        orig_driver = qg._neo4j_driver
+        qg._neo4j_driver = mock_driver
+        try:
+            rows = await qg.query_graph(
+                cypher="MATCH (d:Document {url: 'https://example.com/a'}) RETURN d.title LIMIT 5"
+            )
+        finally:
+            qg._neo4j_driver = orig_driver
+
+        assert rows == [{"title": "Doc"}]
+        mock_driver.session.assert_called_once_with(
+            default_access_mode=neo4j.READ_ACCESS
+        )
+        assert mock_session.execute_read.await_count == 1
 
     @pytest.mark.asyncio
     async def test_uptime_checker_bounds_history_and_disables_redirects(self):
@@ -828,3 +1069,4 @@ class TestSecretHygieneFiles:
         content = (PROJECT_ROOT / "docker-compose.prod.yml").read_text(encoding="utf-8")
         assert "R4gPl4tf0rm_Pr0d_2026!" not in content
         assert "${POSTGRES_PASSWORD" in content
+        assert "pg_isready -U ${POSTGRES_USER:-raguser} -d ${POSTGRES_DB:-ragplatform}" in content

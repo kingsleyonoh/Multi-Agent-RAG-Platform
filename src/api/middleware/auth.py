@@ -51,6 +51,32 @@ def _get_valid_api_keys(settings) -> list[str]:
     return keys
 
 
+def _constant_time_key_matches(api_key: str, valid_keys: list[str]) -> bool:
+    """Compare *api_key* against every key in *valid_keys* without short-circuiting.
+
+    Encodes operands as UTF-8 bytes so non-ASCII header values never raise
+    ``TypeError`` in ``hmac.compare_digest``.
+    """
+    candidate_bytes = api_key.encode("utf-8")
+    matched = False
+    for valid in valid_keys:
+        matched |= hmac.compare_digest(candidate_bytes, valid.encode("utf-8"))
+    return matched
+
+
+def is_valid_api_key(api_key: str, settings=None) -> bool:
+    """Return True iff *api_key* matches a configured valid API key."""
+    cleaned = (api_key or "").strip()
+    if not cleaned:
+        return False
+    if settings is None:
+        settings = get_settings()
+    valid_keys = _get_valid_api_keys(settings)
+    if not valid_keys:
+        return False
+    return _constant_time_key_matches(cleaned, valid_keys)
+
+
 async def require_api_key(request: Request) -> dict:
     """FastAPI dependency — reject requests without a valid API key.
 
@@ -97,7 +123,7 @@ async def require_api_key(request: Request) -> dict:
             },
         )
 
-    if not any(hmac.compare_digest(api_key, valid) for valid in valid_keys):
+    if not _constant_time_key_matches(api_key, valid_keys):
         raise HTTPException(
             status_code=403,
             detail={
