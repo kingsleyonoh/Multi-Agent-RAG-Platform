@@ -146,6 +146,7 @@ class TestMetricsAPIEndpoints:
     def client(self):
         from unittest.mock import AsyncMock, MagicMock
         from src.api.dependencies import get_db_session
+        from src.api.middleware.auth import require_api_key
         from src.llm.cost_tracker import CostTracker
 
         app = FastAPI()
@@ -160,6 +161,10 @@ class TestMetricsAPIEndpoints:
             yield session
 
         app.dependency_overrides[get_db_session] = mock_db_session
+        app.dependency_overrides[require_api_key] = lambda: {
+            "api_key": "test-key",
+            "user_id": "test-user",
+        }
         app.include_router(metrics_router, prefix="/api/metrics")
         return TestClient(app)
 

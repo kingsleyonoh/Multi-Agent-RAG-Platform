@@ -34,11 +34,11 @@ services:
     container_name: multi-agent-rag-db
     restart: unless-stopped
     environment:
-      POSTGRES_DB: ragplatform
-      POSTGRES_USER: raguser
-      POSTGRES_PASSWORD: R4gPl4tf0rm_Pr0d_2026!
+      POSTGRES_DB: ${POSTGRES_DB:-ragplatform}
+      POSTGRES_USER: ${POSTGRES_USER:-raguser}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U raguser -d ragplatform"]
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-raguser} -d ${POSTGRES_DB:-ragplatform}"]
       interval: 10s
       timeout: 5s
       retries: 5

@@ -18,18 +18,23 @@ from __future__ import annotations
 import uuid
 
 import structlog
-from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel
+from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from src.api.dependencies import get_db_session
+from src.api.middleware.auth import require_api_key
 from src.db.models import Conversation, Message
 
 logger = structlog.get_logger(__name__)
 
-router = APIRouter(prefix="/api/conversations", tags=["conversations"])
+router = APIRouter(
+    prefix="/api/conversations",
+    tags=["conversations"],
+    dependencies=[Depends(require_api_key)],
+)
 
 
 # ── Schemas ─────────────────────────────────────────────────────────
@@ -38,9 +43,9 @@ router = APIRouter(prefix="/api/conversations", tags=["conversations"])
 class CreateConversationRequest(BaseModel):
     """Request body for creating a conversation."""
 
-    user_id: str
-    title: str | None = None
-    model_preference: str | None = None
+    user_id: str = Field(..., min_length=1, max_length=128)
+    title: str | None = Field(default=None, max_length=300)
+    model_preference: str | None = Field(default=None, max_length=200)
 
 
 class ConversationResponse(BaseModel):
@@ -59,11 +64,11 @@ class ConversationResponse(BaseModel):
 class AddMessageRequest(BaseModel):
     """Request body for adding a message."""
 
-    role: str
-    content: str
-    model_used: str | None = None
-    tokens_in: int | None = None
-    tokens_out: int | None = None
+    role: str = Field(..., min_length=1, max_length=32)
+    content: str = Field(..., min_length=1, max_length=32000)
+    model_used: str | None = Field(default=None, max_length=200)
+    tokens_in: int | None = Field(default=None, ge=0)
+    tokens_out: int | None = Field(default=None, ge=0)
 
 
 class MessageResponse(BaseModel):
@@ -136,13 +141,15 @@ async def create_conversation(
 
 @router.get("")
 async def list_conversations(
-    user_id: str,
+    user_id: str = Query(..., min_length=1, max_length=128),
+    limit: int = Query(default=50, ge=1, le=200),
     session: AsyncSession = Depends(get_db_session),
 ) -> list[dict]:
     """List conversations for a user.
 
     Args:
         user_id: Filter conversations by user ID.
+        limit: Maximum number of conversations to return (1-200).
 
     Returns:
         List of conversation dicts.
@@ -151,6 +158,7 @@ async def list_conversations(
         select(Conversation)
         .where(Conversation.user_id == user_id)
         .order_by(Conversation.updated_at.desc())
+        .limit(limit)
     )
     result = await session.execute(stmt)
     rows = result.scalars().all()

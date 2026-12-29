@@ -10,22 +10,27 @@ Usage::
 
 from __future__ import annotations
 
+import json
 import uuid
 
 import structlog
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.api.dependencies import get_db_session, get_settings_dep
 from src.api.middleware.auth import require_api_key
 from src.config import Settings
 from src.ingestion.embedder import embed_texts
+from src.lib.sanitize import sanitize_error_message
 from src.retrieval.vector_search import search as vector_search
 
 logger = structlog.get_logger(__name__)
 
 router = APIRouter(prefix="/api", tags=["search"])
+
+_MAX_METADATA_KEYS = 50
+_MAX_METADATA_JSON_BYTES = 16 * 1024
 
 
 # ── Schemas ────────────────────────────────────────────────────
@@ -34,11 +39,25 @@ router = APIRouter(prefix="/api", tags=["search"])
 class SearchRequest(BaseModel):
     """Search query payload."""
 
-    query: str
+    query: str = Field(..., min_length=1, max_length=4000)
     top_k: int = Field(default=10, ge=1, le=50)
     threshold: float = Field(default=0.7, ge=0.0, le=1.0)
-    document_ids: list[uuid.UUID] | None = None
+    document_ids: list[uuid.UUID] | None = Field(default=None, max_length=100)
     metadata: dict | None = None
+
+    @field_validator("metadata")
+    @classmethod
+    def _validate_metadata(cls, value: dict | None) -> dict | None:
+        if value is None:
+            return None
+        if len(value) > _MAX_METADATA_KEYS:
+            raise ValueError(f"metadata cannot exceed {_MAX_METADATA_KEYS} keys")
+        encoded = json.dumps(value, default=str).encode("utf-8")
+        if len(encoded) > _MAX_METADATA_JSON_BYTES:
+            raise ValueError(
+                f"metadata payload exceeds {_MAX_METADATA_JSON_BYTES} bytes"
+            )
+        return value
 
 
 class SearchResultItem(BaseModel):
@@ -86,8 +105,14 @@ async def search_documents(
         )
         query_embedding = embeddings[0]
     except RuntimeError as exc:
+        env = getattr(settings, "ENV", "production")
         raise HTTPException(
-            status_code=502, detail=f"Embedding failed: {exc}"
+            status_code=502,
+            detail=sanitize_error_message(
+                exc,
+                env=env,
+                fallback="Embedding service failed.",
+            ),
         ) from exc
 
     # 2. Vector search

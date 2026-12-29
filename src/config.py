@@ -34,6 +34,21 @@ class Settings(BaseSettings):
     LOG_LEVEL: Literal["debug", "info", "warning", "error"] = "info"
 
     # ------------------------------------------------------------------
+    # CORS (fail-closed: empty denies all cross-origin browser requests)
+    # ------------------------------------------------------------------
+    CORS_ORIGINS: str = ""
+    CORS_ALLOW_CREDENTIALS: bool = False
+
+    # ------------------------------------------------------------------
+    # Payload & Ingestion Bounds
+    # ------------------------------------------------------------------
+    MAX_UPLOAD_BYTES: int = Field(default=10 * 1024 * 1024, ge=1024)
+    MAX_DOCUMENT_CHARS: int = Field(default=500_000, ge=1000)
+    MAX_CHUNKS_PER_DOCUMENT: int = Field(default=1000, ge=1)
+    MAX_URL_RESPONSE_BYTES: int = Field(default=5 * 1024 * 1024, ge=1024)
+    MAX_PDF_PAGES: int = Field(default=200, ge=1)
+
+    # ------------------------------------------------------------------
     # Databases (required — no usable defaults)
     # ------------------------------------------------------------------
     DATABASE_URL: str
@@ -123,6 +138,36 @@ class Settings(BaseSettings):
     def debug(self) -> bool:
         """True when running in development (enables verbose logging, etc.)."""
         return self.ENV == "development"
+
+    def get_cors_origins(self) -> list[str]:
+        """Parse and validate CORS allowed origins (fail-closed).
+
+        Empty ``CORS_ORIGINS`` returns ``[]`` (no cross-origin access).
+        Wildcard ``*`` is rejected when ``CORS_ALLOW_CREDENTIALS`` is
+        enabled or when running in production.
+        """
+        origins = [
+            o.strip().rstrip("/")
+            for o in self.CORS_ORIGINS.split(",")
+            if o.strip()
+        ]
+        if "*" in origins:
+            if self.is_production:
+                raise ValueError(
+                    "Wildcard '*' CORS_ORIGINS is forbidden in production."
+                )
+            if self.CORS_ALLOW_CREDENTIALS:
+                raise ValueError(
+                    "Wildcard '*' CORS_ORIGINS cannot be combined with CORS_ALLOW_CREDENTIALS=True."
+                )
+        for origin in origins:
+            if origin != "*" and not (
+                origin.startswith("http://") or origin.startswith("https://")
+            ):
+                raise ValueError(
+                    f"Invalid CORS origin '{origin}': must start with http:// or https://"
+                )
+        return origins
 
     model_config = {
         "env_file": ".env",

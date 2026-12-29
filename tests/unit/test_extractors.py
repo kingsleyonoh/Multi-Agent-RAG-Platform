@@ -150,19 +150,28 @@ class TestUrlExtractor:
 
     @pytest.mark.asyncio
     async def test_extracts_text_from_html(self, respx_mock) -> None:
+        from unittest.mock import AsyncMock, patch
         from src.ingestion.extractors.url import extract
 
         html = "<html><body><h1>Title</h1><p>Hello world</p></body></html>"
-        respx_mock.get("https://example.com/page").mock(
+        route = respx_mock.get("https://93.184.216.34/page").mock(
             return_value=__import__("httpx").Response(200, text=html),
         )
 
-        result = await extract("https://example.com/page")
+        with patch(
+            "src.ingestion.extractors.url._resolve_host_ips",
+            new_callable=AsyncMock,
+            return_value=["93.184.216.34"],
+        ):
+            result = await extract("https://example.com/page")
+
         assert "Title" in result
         assert "Hello world" in result
+        assert route.calls[0].request.headers["host"] == "example.com"
 
     @pytest.mark.asyncio
     async def test_strips_script_and_style_tags(self, respx_mock) -> None:
+        from unittest.mock import AsyncMock, patch
         from src.ingestion.extractors.url import extract
 
         html = (
@@ -172,34 +181,51 @@ class TestUrlExtractor:
             "<p>Visible text</p>"
             "</body></html>"
         )
-        respx_mock.get("https://example.com/js").mock(
+        respx_mock.get("https://93.184.216.34/js").mock(
             return_value=__import__("httpx").Response(200, text=html),
         )
 
-        result = await extract("https://example.com/js")
+        with patch(
+            "src.ingestion.extractors.url._resolve_host_ips",
+            new_callable=AsyncMock,
+            return_value=["93.184.216.34"],
+        ):
+            result = await extract("https://example.com/js")
         assert "var x" not in result
         assert "color:red" not in result
         assert "Visible text" in result
 
     @pytest.mark.asyncio
     async def test_non_200_raises(self, respx_mock) -> None:
+        from unittest.mock import AsyncMock, patch
         from src.ingestion.extractors.url import extract
 
-        respx_mock.get("https://example.com/404").mock(
+        respx_mock.get("https://93.184.216.34/404").mock(
             return_value=__import__("httpx").Response(404),
         )
 
-        with pytest.raises(ValueError, match="(?i)status|fetch|failed"):
-            await extract("https://example.com/404")
+        with patch(
+            "src.ingestion.extractors.url._resolve_host_ips",
+            new_callable=AsyncMock,
+            return_value=["93.184.216.34"],
+        ):
+            with pytest.raises(ValueError, match="(?i)status|fetch|failed"):
+                await extract("https://example.com/404")
 
     @pytest.mark.asyncio
     async def test_empty_body_raises(self, respx_mock) -> None:
+        from unittest.mock import AsyncMock, patch
         from src.ingestion.extractors.url import extract
 
         html = "<html><body></body></html>"
-        respx_mock.get("https://example.com/empty").mock(
+        respx_mock.get("https://93.184.216.34/empty").mock(
             return_value=__import__("httpx").Response(200, text=html),
         )
 
-        with pytest.raises(ValueError, match="EMPTY_DOCUMENT"):
-            await extract("https://example.com/empty")
+        with patch(
+            "src.ingestion.extractors.url._resolve_host_ips",
+            new_callable=AsyncMock,
+            return_value=["93.184.216.34"],
+        ):
+            with pytest.raises(ValueError, match="EMPTY_DOCUMENT"):
+                await extract("https://example.com/empty")

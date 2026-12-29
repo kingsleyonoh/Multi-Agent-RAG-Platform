@@ -16,6 +16,8 @@ import logging
 
 from redis.asyncio import Redis
 
+from src.lib.sanitize import sanitize_text
+
 logger = logging.getLogger(__name__)
 
 # ── Module-level cache ──────────────────────────────────────────
@@ -36,7 +38,7 @@ def get_client(url: str) -> Redis:
 
     client = Redis.from_url(url, decode_responses=True)
     _clients[url] = client
-    logger.info("Created Redis async client for %s", url)
+    logger.info("Created Redis async client for %s", sanitize_text(url))
     return client
 
 

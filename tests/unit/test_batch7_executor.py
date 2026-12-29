@@ -190,6 +190,7 @@ class TestConversationAPI:
     @pytest.fixture
     def app(self):
         from src.api.dependencies import get_db_session
+        from src.api.middleware.auth import require_api_key
         from src.main import create_app
 
         mock_session = AsyncMock()
@@ -207,6 +208,10 @@ class TestConversationAPI:
 
         app = create_app()
         app.dependency_overrides[get_db_session] = _db_override
+        app.dependency_overrides[require_api_key] = lambda: {
+            "api_key": "test-key",
+            "user_id": "user-1",
+        }
         return app
 
     @pytest.fixture

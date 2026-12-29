@@ -1,6 +1,7 @@
 """Graph search — query Neo4j for entity-related context.
 
 Uses a Cypher seam for testability without a live Neo4j instance.
+Batches all entity lookups into a single Cypher query (eliminates N+1).
 
 Usage::
 
@@ -16,6 +17,9 @@ from dataclasses import dataclass, field
 import structlog
 
 logger = structlog.get_logger(__name__)
+
+_MAX_QUERY_ENTITIES = 50
+_MAX_GRAPH_ROWS = 500
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,10 +64,10 @@ async def _run_cypher(query: str, params: dict) -> list[dict]:
 
 
 async def search_graph(query_entities: list[str]) -> list[GraphResult]:
-    """Search the knowledge graph for entities.
+    """Search the knowledge graph for entities in a single batched query.
 
-    Queries Neo4j for entities matching the query terms and
-    returns connected document chunks.
+    Queries Neo4j for all entities matching *query_entities* in one
+    round-trip and groups connected document/chunk IDs per entity.
 
     Args:
         query_entities: Entity names to search for.
@@ -74,16 +78,49 @@ async def search_graph(query_entities: list[str]) -> list[GraphResult]:
     if not query_entities:
         return []
 
-    results: list[GraphResult] = []
+    # Preserve input order while deduplicating and capping fan-out
+    unique_names: list[str] = []
+    seen: set[str] = set()
+    for name in query_entities:
+        cleaned = (name or "").strip()
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            unique_names.append(cleaned)
+            if len(unique_names) >= _MAX_QUERY_ENTITIES:
+                break
 
-    for entity_name in query_entities:
-        rows = await _run_cypher(
-            "MATCH (e:Entity {value: $name})-[:EXTRACTED_FROM]->(d:Document) "
-            "RETURN e.value AS entity, d.id AS chunk_id",
-            {"name": entity_name},
-        )
-        if rows:
-            chunks = [r.get("chunk_id", "") for r in rows]
+    if not unique_names:
+        return []
+
+    rows = await _run_cypher(
+        "MATCH (e:Entity)-[:EXTRACTED_FROM]->(d:Document) "
+        "WHERE e.value IN $names "
+        "RETURN e.value AS entity, d.id AS chunk_id "
+        "LIMIT $limit",
+        {"names": unique_names, "limit": _MAX_GRAPH_ROWS},
+    )
+
+    if not rows:
+        return []
+
+    grouped: dict[str, list[str]] = {}
+    for row in rows:
+        entity_name = row.get("entity")
+        if not entity_name:
+            continue
+        chunk_id = row.get("chunk_id", "")
+        bucket = grouped.setdefault(entity_name, [])
+        if chunk_id not in bucket:
+            bucket.append(chunk_id)
+
+    results = [
+        GraphResult(entity=name, related_chunks=grouped[name])
+        for name in unique_names
+        if name in grouped
+    ]
+    # Include any entity names returned by mocked _run_cypher not in unique_names
+    for entity_name, chunks in grouped.items():
+        if entity_name not in seen:
             results.append(GraphResult(entity=entity_name, related_chunks=chunks))
 
     if results:

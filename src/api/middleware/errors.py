@@ -26,6 +26,8 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware
 
+from src.lib.sanitize import sanitize_text
+
 
 # ── Helpers ──────────────────────────────────────────────────────────
 
@@ -36,7 +38,10 @@ _STATUS_CODE_MAP: dict[int, str] = {
     404: "NOT_FOUND",
     405: "METHOD_NOT_ALLOWED",
     409: "CONFLICT",
+    413: "PAYLOAD_TOO_LARGE",
     429: "RATE_LIMIT_EXCEEDED",
+    502: "BAD_GATEWAY",
+    503: "SERVICE_UNAVAILABLE",
 }
 
 
@@ -67,13 +72,19 @@ async def _http_exception_handler(
     detail = exc.detail
 
     if isinstance(detail, dict) and "error" in detail:
+        sanitized_detail = dict(detail)
+        err_obj = dict(detail["error"]) if isinstance(detail["error"], dict) else detail["error"]
+        if isinstance(err_obj, dict) and isinstance(err_obj.get("message"), str):
+            err_obj["message"] = sanitize_text(err_obj["message"])
+            sanitized_detail["error"] = err_obj
         return JSONResponse(
             status_code=exc.status_code,
-            content=detail,
+            content=sanitized_detail,
         )
 
     code = _STATUS_CODE_MAP.get(exc.status_code, "HTTP_ERROR")
-    message = detail if isinstance(detail, str) else str(detail)
+    raw_message = detail if isinstance(detail, str) else str(detail)
+    message = sanitize_text(raw_message)
     return JSONResponse(
         status_code=exc.status_code,
         content=_error_body(code, message),
@@ -116,9 +127,12 @@ class _CatchAllMiddleware(BaseHTTPMiddleware):
         except Exception as exc:
             details: list[str] | None = None
             if self._env != "production":
-                details = traceback.format_exception(
-                    type(exc), exc, exc.__traceback__,
-                )
+                details = [
+                    sanitize_text(line)
+                    for line in traceback.format_exception(
+                        type(exc), exc, exc.__traceback__,
+                    )
+                ]
             return JSONResponse(
                 status_code=500,
                 content=_error_body(

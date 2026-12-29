@@ -1,6 +1,6 @@
 """Document ingestion pipeline.
 
-Orchestrates extract → hash → dedup → chunk → embed → store.
+Orchestrates extract → size-check → hash → dedup → chunk → embed → store.
 
 Usage::
 
@@ -15,6 +15,7 @@ Usage::
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 
 import structlog
@@ -22,12 +23,32 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.db.models import Chunk, Document
-from src.ingestion.chunker import chunk_text
+from src.ingestion.chunker import ChunkResult, chunk_text
 from src.ingestion.embedder import embed_texts
-from src.ingestion.entity_extractor import extract_entities, upsert_entities
+from src.ingestion.entity_extractor import (
+    ExtractedEntity,
+    extract_entities,
+    upsert_entities,
+)
 from src.lib.utils import content_hash
 
 logger = structlog.get_logger(__name__)
+
+_DEFAULT_MAX_DOCUMENT_CHARS = 500_000
+_DEFAULT_MAX_CHUNKS_PER_DOCUMENT = 1000
+
+
+def _extract_unique_entities(chunks: list[ChunkResult]) -> list[ExtractedEntity]:
+    """Extract and deduplicate entities across all document chunks."""
+    unique: list[ExtractedEntity] = []
+    seen: set[tuple[str, str]] = set()
+    for chunk in chunks:
+        for ent in extract_entities(chunk.content):
+            key = (ent.type, ent.value)
+            if key not in seen:
+                seen.add(key)
+                unique.append(ent)
+    return unique
 
 
 async def ingest_document(
@@ -39,7 +60,7 @@ async def ingest_document(
     session: AsyncSession,
     settings: object,
 ) -> uuid.UUID:
-    """Ingest a document: extract → dedup → chunk → embed → store.
+    """Ingest a document: validate → dedup → chunk → embed → store.
 
     Args:
         title: Document title.
@@ -53,11 +74,19 @@ async def ingest_document(
         The UUID of the new or existing document.
 
     Raises:
-        ValueError: If *content* is empty.
+        ValueError: If *content* is empty or exceeds size/chunk limits.
         RuntimeError: If embedding fails.
     """
     if not content.strip():
         raise ValueError("EMPTY_DOCUMENT")
+
+    max_chars = getattr(settings, "MAX_DOCUMENT_CHARS", _DEFAULT_MAX_DOCUMENT_CHARS)
+    if not isinstance(max_chars, int):
+        max_chars = _DEFAULT_MAX_DOCUMENT_CHARS
+    if len(content) > max_chars:
+        raise ValueError(
+            f"DOCUMENT_TOO_LARGE: document exceeds maximum length of {max_chars} characters"
+        )
 
     # ── Dedup by content hash ──────────────────────────────────
     doc_hash = content_hash(content)
@@ -68,11 +97,19 @@ async def ingest_document(
         logger.info("document_duplicate", hash=doc_hash[:12], existing_id=str(existing.id))
         return existing.id
 
-    # ── Chunk ──────────────────────────────────────────────────
-    chunks = chunk_text(
+    # ── Chunk (offloaded off event loop) ───────────────────────
+    max_chunks = getattr(
+        settings, "MAX_CHUNKS_PER_DOCUMENT", _DEFAULT_MAX_CHUNKS_PER_DOCUMENT
+    )
+    if not isinstance(max_chunks, int):
+        max_chunks = _DEFAULT_MAX_CHUNKS_PER_DOCUMENT
+
+    chunks = await asyncio.to_thread(
+        chunk_text,
         content,
         chunk_size=settings.CHUNK_SIZE,
         overlap=settings.CHUNK_OVERLAP,
+        max_chunks=max_chunks,
     )
 
     # ── Embed ──────────────────────────────────────────────────
@@ -112,11 +149,8 @@ async def ingest_document(
 
     await session.flush()
 
-    # ── Entity extraction → Neo4j ─────────────────────────────
-    all_entities = []
-    for chunk in chunks:
-        entities = extract_entities(chunk.content)
-        all_entities.extend(entities)
+    # ── Entity extraction (offloaded) → Neo4j batched upsert ──
+    all_entities = await asyncio.to_thread(_extract_unique_entities, chunks)
     if all_entities:
         await upsert_entities(all_entities, str(doc_id))
 

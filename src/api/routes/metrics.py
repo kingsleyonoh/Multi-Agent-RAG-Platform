@@ -12,9 +12,10 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.api.dependencies import get_cost_tracker, get_db_session
+from src.api.middleware.auth import require_api_key
 from src.db.models import Evaluation
 
-router = APIRouter(tags=["metrics"])
+router = APIRouter(tags=["metrics"], dependencies=[Depends(require_api_key)])
 
 
 # ── endpoints ────────────────────────────────────────────────────────

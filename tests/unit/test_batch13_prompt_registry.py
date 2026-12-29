@@ -143,6 +143,7 @@ class TestPromptAPIEndpoints:
         from unittest.mock import AsyncMock, MagicMock
 
         from src.api.dependencies import get_db_session
+        from src.api.middleware.auth import require_api_key
 
         # Create a mock prompt that behaves like the ORM model
         mock_prompt = MagicMock()
@@ -183,6 +184,10 @@ class TestPromptAPIEndpoints:
         app = FastAPI()
         app.include_router(prompts_router, prefix="/api/prompts")
         app.dependency_overrides[get_db_session] = _override
+        app.dependency_overrides[require_api_key] = lambda: {
+            "api_key": "test-key",
+            "user_id": "test-user",
+        }
         return TestClient(app)
 
     def test_create_prompt_endpoint(self, client):
