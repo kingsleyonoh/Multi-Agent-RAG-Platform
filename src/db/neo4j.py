@@ -19,6 +19,8 @@ from typing import Dict
 
 from neo4j import AsyncGraphDatabase, AsyncDriver
 
+from src.lib.sanitize import sanitize_text
+
 logger = logging.getLogger(__name__)
 
 # ── Module-level cache ──────────────────────────────────────────
@@ -38,7 +40,7 @@ def get_driver(uri: str, user: str, password: str) -> AsyncDriver:
 
     driver = AsyncGraphDatabase.driver(uri, auth=(user, password))
     _drivers[uri] = driver
-    logger.info("Created Neo4j async driver for %s", uri)
+    logger.info("Created Neo4j async driver for %s", sanitize_text(uri))
     return driver
 
 

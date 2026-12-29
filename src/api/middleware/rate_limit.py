@@ -1,8 +1,9 @@
 """Rate limiting middleware — fixed-window Redis counter.
 
-Uses ``INCR`` + ``EXPIRE`` per ``api_key:path:minute`` to enforce
-per-endpoint limits from PRD §8b.  Fails open when Redis is
-unreachable so the API degrades gracefully.
+Uses ``INCR`` + ``EXPIRE`` per hashed identity, normalized route
+pattern, and minute bucket to enforce per-endpoint limits from PRD §8b.
+Fails open when Redis is unreachable or times out so the API degrades
+gracefully.
 
 Public API
 ----------
@@ -11,6 +12,8 @@ RateLimitMiddleware  — Starlette ``BaseHTTPMiddleware`` subclass.
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import logging
 import re
 import time
@@ -24,29 +27,32 @@ from src.db.redis import get_client
 
 logger = logging.getLogger(__name__)
 
+# Maximum time to wait for Redis rate-limit operations before failing open.
+_REDIS_TIMEOUT_SECONDS: float = 2.0
+
 
 # ── Per-endpoint rate limits (PRD §8b) ──────────────────────────
-# Key = (HTTP method regex, path regex) → value = requests per minute.
+# Key = (HTTP method, compiled path regex, normalized bucket label, limit/min).
 # Order matters — first match wins.  Default fallback at the end.
 
-_RATE_LIMITS: list[tuple[str, str, int]] = [
-    ("POST", r"^/api/chat$",               60),
-    ("POST", r"^/api/chat/sync$",           30),
-    ("POST", r"^/api/documents$",           20),
-    ("POST", r"^/api/documents/url$",       10),
-    ("GET",  r"^/api/documents$",          100),
-    ("GET",  r"^/api/documents/[^/]+$",    100),
-    ("DELETE", r"^/api/documents/[^/]+$",   20),
-    ("POST", r"^/api/search$",            200),
-    ("GET",  r"^/api/conversations$",     100),
-    ("GET",  r"^/api/conversations/[^/]+$", 100),
-    ("DELETE", r"^/api/conversations/[^/]+$", 20),
-    ("GET",  r"^/api/graph/",              50),
-    ("POST", r"^/api/prompts$",            20),
-    ("GET",  r"^/api/prompts$",           100),
-    ("PUT",  r"^/api/prompts/[^/]+$",      20),
-    ("GET",  r"^/api/metrics/",            30),
-    ("GET",  r"^/api/cache/stats$",        30),
+_RATE_LIMITS: list[tuple[str, re.Pattern[str], str, int]] = [
+    ("POST",   re.compile(r"^/api/chat$"),                    "POST:/api/chat",                   60),
+    ("POST",   re.compile(r"^/api/chat/sync$"),               "POST:/api/chat/sync",              30),
+    ("POST",   re.compile(r"^/api/documents$"),               "POST:/api/documents",              20),
+    ("POST",   re.compile(r"^/api/documents/url$"),           "POST:/api/documents/url",          10),
+    ("GET",    re.compile(r"^/api/documents$"),               "GET:/api/documents",              100),
+    ("GET",    re.compile(r"^/api/documents/[^/]+$"),         "GET:/api/documents/:id",          100),
+    ("DELETE", re.compile(r"^/api/documents/[^/]+$"),         "DELETE:/api/documents/:id",        20),
+    ("POST",   re.compile(r"^/api/search$"),                  "POST:/api/search",                200),
+    ("GET",    re.compile(r"^/api/conversations$"),           "GET:/api/conversations",          100),
+    ("GET",    re.compile(r"^/api/conversations/[^/]+$"),     "GET:/api/conversations/:id",      100),
+    ("DELETE", re.compile(r"^/api/conversations/[^/]+$"),     "DELETE:/api/conversations/:id",    20),
+    ("GET",    re.compile(r"^/api/graph/"),                   "GET:/api/graph/*",                 50),
+    ("POST",   re.compile(r"^/api/prompts$"),                 "POST:/api/prompts",                20),
+    ("GET",    re.compile(r"^/api/prompts$"),                 "GET:/api/prompts",                100),
+    ("PUT",    re.compile(r"^/api/prompts/[^/]+$"),           "PUT:/api/prompts/:id",             20),
+    ("GET",    re.compile(r"^/api/metrics/"),                 "GET:/api/metrics/*",               30),
+    ("GET",    re.compile(r"^/api/cache/stats$"),             "GET:/api/cache/stats",             30),
 ]
 
 _DEFAULT_LIMIT = 60  # fallback for unmatched routes
@@ -55,12 +61,24 @@ _DEFAULT_LIMIT = 60  # fallback for unmatched routes
 _EXEMPT_PATHS = {"/api/health"}
 
 
+def _match_rule(method: str, path: str) -> tuple[str, int]:
+    """Return ``(normalized_route_key, limit_per_minute)`` for *method* + *path*."""
+    upper_method = method.upper()
+    for rule_method, pattern, route_key, limit in _RATE_LIMITS:
+        if upper_method == rule_method and pattern.match(path):
+            return route_key, limit
+    return f"{upper_method}:other", _DEFAULT_LIMIT
+
+
 def _get_limit(method: str, path: str) -> int:
     """Return the per-minute limit for the given method + path."""
-    for rule_method, pattern, limit in _RATE_LIMITS:
-        if method.upper() == rule_method and re.match(pattern, path):
-            return limit
-    return _DEFAULT_LIMIT
+    _, limit = _match_rule(method, path)
+    return limit
+
+
+def _hash_identity(raw_identity: str) -> str:
+    """Hash API key / client identifier so raw secrets never appear in Redis keys."""
+    return hashlib.sha256(raw_identity.encode("utf-8")).hexdigest()[:24]
 
 
 def _get_redis_client():
@@ -85,19 +103,36 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
             return await call_next(request)
 
         method = request.method
-        limit = _get_limit(method, path)
-        api_key = request.headers.get("X-API-Key", "anonymous")
+        route_key, limit = _match_rule(method, path)
+
+        api_key = (request.headers.get("X-API-Key") or "").strip()
+        if api_key:
+            identity = f"key:{_hash_identity(api_key)}"
+        else:
+            client_host = request.client.host if request.client else "unknown"
+            identity = f"ip:{_hash_identity(client_host)}"
+
         minute_bucket = int(time.time()) // 60
-        redis_key = f"ratelimit:{api_key}:{path}:{minute_bucket}"
+        redis_key = f"ratelimit:{identity}:{route_key}:{minute_bucket}"
 
         try:
             redis = _get_redis_client()
-            count = await redis.incr(redis_key)
+            count = await asyncio.wait_for(
+                redis.incr(redis_key),
+                timeout=_REDIS_TIMEOUT_SECONDS,
+            )
 
-            if count == 1:
-                await redis.expire(redis_key, 60)
+            ttl = await asyncio.wait_for(
+                redis.ttl(redis_key),
+                timeout=_REDIS_TIMEOUT_SECONDS,
+            )
+            if count == 1 or ttl < 0:
+                await asyncio.wait_for(
+                    redis.expire(redis_key, 60),
+                    timeout=_REDIS_TIMEOUT_SECONDS,
+                )
+                ttl = 60
 
-            ttl = await redis.ttl(redis_key)
             reset_at = int(time.time()) + max(ttl, 0)
             remaining = max(limit - count, 0)
 

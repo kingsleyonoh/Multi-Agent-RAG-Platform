@@ -66,18 +66,18 @@ class EntityMemory:
     # ── Testable seams ───────────────────────────────────────────────
 
     async def _store_entities(self, entities: list[Entity]) -> None:
-        """Store entities in Neo4j. No-op when driver is unavailable."""
-        if self._neo4j_driver is None:
+        """Store entities in Neo4j in a single batched query (eliminates N+1)."""
+        if self._neo4j_driver is None or not entities:
             return
 
+        payloads = [{"value": e.value, "type": e.type} for e in entities]
         async with self._neo4j_driver.session() as session:
-            for e in entities:
-                await session.run(
-                    "MERGE (e:Entity {value: $value}) "
-                    "SET e.type = $type",
-                    value=e.value,
-                    type=e.type,
-                )
+            await session.run(
+                "UNWIND $entities AS ent "
+                "MERGE (e:Entity {value: ent.value}) "
+                "SET e.type = ent.type",
+                entities=payloads,
+            )
         logger.debug("entities_stored_neo4j", count=len(entities))
 
     async def _query_entities(self, entity_values: list[str]) -> list[dict]:

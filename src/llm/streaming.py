@@ -1,7 +1,8 @@
 """SSE streaming wrapper for LLM chat completions.
 
 Provides an async generator that yields Server-Sent Events from
-OpenRouter's streaming API.
+OpenRouter's streaming API with explicit HTTP timeouts, redirect
+protection, and sanitized error reporting.
 
 Usage::
 
@@ -14,15 +15,31 @@ Usage::
 from __future__ import annotations
 
 import json
+from collections.abc import AsyncGenerator
 
 import httpx
 import structlog
-from tenacity import retry, stop_after_attempt, wait_exponential
+from tenacity import (
+    retry,
+    retry_if_exception,
+    stop_after_attempt,
+    wait_exponential,
+)
+
+from src.lib.sanitize import sanitize_text
 
 logger = structlog.get_logger(__name__)
 
+_STREAM_HTTP_TIMEOUT = httpx.Timeout(connect=10.0, read=120.0, write=10.0, pool=10.0)
+
+
+def _is_retryable_stream_error(exc: BaseException) -> bool:
+    """Retry only transient transport/timeout errors."""
+    return isinstance(exc, (httpx.TransportError, httpx.TimeoutException))
+
 
 @retry(
+    retry=retry_if_exception(_is_retryable_stream_error),
     stop=stop_after_attempt(3),
     wait=wait_exponential(multiplier=1, min=1, max=8),
     reraise=True,
@@ -30,12 +47,12 @@ logger = structlog.get_logger(__name__)
 async def _stream_request(
     url: str, payload: dict, headers: dict,
 ) -> httpx.Response:
-    """Make the streaming HTTP POST with retry on connection errors."""
-    async with httpx.AsyncClient(timeout=120.0) as client:
-        resp = await client.post(url, json=payload, headers=headers)
-    if resp.status_code >= 500:
-        raise RuntimeError(f"LLM_PROVIDER_ERROR: Server error {resp.status_code}")
-    return resp
+    """Make the streaming HTTP POST with retry on transient network errors."""
+    async with httpx.AsyncClient(
+        timeout=_STREAM_HTTP_TIMEOUT,
+        follow_redirects=False,
+    ) as client:
+        return await client.post(url, json=payload, headers=headers)
 
 
 def format_sse(data: dict) -> str:
@@ -56,11 +73,11 @@ async def stream_chat_completion(
     model: str,
     settings: object,
     temperature: float = 0.7,
-) -> __import__("collections.abc", fromlist=["AsyncGenerator"]).AsyncGenerator:
+) -> AsyncGenerator[dict, None]:
     """Stream chat completion tokens as SSE events.
 
     Yields dicts with ``token`` (str) and ``done`` (bool) keys.
-    On API error, yields a single ``{"error": ...}`` event.
+    On API error, yields a single ``{"error": ..., "done": True}`` event.
 
     Args:
         messages: OpenAI-format message list.
@@ -92,7 +109,10 @@ async def stream_chat_completion(
 
         if resp.status_code != 200:
             logger.error("stream_api_error", status=resp.status_code)
-            yield {"error": f"LLM API failed with status {resp.status_code}", "done": True}
+            yield {
+                "error": f"LLM API failed with status {resp.status_code}",
+                "done": True,
+            }
             return
 
         # Parse SSE lines from response body
@@ -119,6 +139,6 @@ async def stream_chat_completion(
         # If we reach here without [DONE], signal completion
         yield {"done": True}
 
-    except httpx.HTTPError as exc:
-        logger.error("stream_connection_error", error=str(exc))
-        yield {"error": f"Connection error: {exc}", "done": True}
+    except (httpx.HTTPError, RuntimeError) as exc:
+        logger.error("stream_connection_error", error=sanitize_text(str(exc)))
+        yield {"error": "Upstream LLM connection error", "done": True}

@@ -13,7 +13,9 @@ from __future__ import annotations
 import uuid
 from typing import Any
 
-from jinja2 import Template
+from jinja2.sandbox import SandboxedEnvironment
+
+_SANDBOX_ENV = SandboxedEnvironment(autoescape=False)
 
 
 class PromptRegistry:
@@ -85,9 +87,9 @@ class PromptRegistry:
         prompt_id: str,
         variables: dict[str, Any],
     ) -> str | None:
-        """Render a stored Jinja2 template with *variables*."""
+        """Render a stored Jinja2 template inside a sandboxed environment."""
         entry = self._prompts.get(prompt_id)
         if entry is None:
             return None
-        tpl = Template(entry["template"])
+        tpl = _SANDBOX_ENV.from_string(entry["template"])
         return tpl.render(**variables)

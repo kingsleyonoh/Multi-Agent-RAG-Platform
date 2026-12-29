@@ -160,8 +160,14 @@ class TestCacheStatsEndpoint:
 
     @pytest.fixture()
     def client(self):
+        from src.api.middleware.auth import require_api_key
+
         app = FastAPI()
         app.state.semantic_cache = SemanticCache()
+        app.dependency_overrides[require_api_key] = lambda: {
+            "api_key": "test-key",
+            "user_id": "test-user",
+        }
         app.include_router(cache_router, prefix="/api/cache")
         return TestClient(app)
 

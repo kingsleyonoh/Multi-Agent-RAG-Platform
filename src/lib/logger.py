@@ -33,6 +33,8 @@ from structlog.contextvars import (
     merge_contextvars,
 )
 
+from src.lib.sanitize import sanitize_log_event
+
 
 def setup_logging(
     *,
@@ -56,6 +58,7 @@ def setup_logging(
 
     shared_processors: list[structlog.types.Processor] = [
         merge_contextvars,
+        sanitize_log_event,
         structlog.stdlib.add_log_level,
         structlog.processors.TimeStamper(fmt="iso"),
         structlog.stdlib.ProcessorFormatter.wrap_for_formatter,

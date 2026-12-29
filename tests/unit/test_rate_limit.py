@@ -156,16 +156,17 @@ class TestRateLimitMiddleware:
 
     @pytest.mark.asyncio
     async def test_key_isolation(self, transport):
-        """Different API keys should have independent counters."""
-        call_count = 0
+        """Different API keys should have independent hashed counters (no raw key leak)."""
+        seen_keys: dict[str, int] = {}
 
         async def incr_side_effect(key, *args, **kwargs):
-            # Return different counts based on key content
-            nonlocal call_count
-            call_count += 1
-            if "key-alpha" in key:
-                return 101  # over limit
-            return 1  # under limit
+            # Raw API key must never appear in the Redis key
+            assert "key-alpha" not in key
+            assert "key-beta" not in key
+            if key not in seen_keys:
+                # First distinct key goes over limit; second stays under
+                seen_keys[key] = 101 if len(seen_keys) == 0 else 1
+            return seen_keys[key]
 
         redis_mock = _mock_redis()
         redis_mock.incr.side_effect = incr_side_effect
@@ -181,5 +182,6 @@ class TestRateLimitMiddleware:
                     headers={"X-API-Key": "key-beta"},
                 )
 
+        assert len(seen_keys) == 2
         assert resp_alpha.status_code == 429
         assert resp_beta.status_code == 200

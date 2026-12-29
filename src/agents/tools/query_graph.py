@@ -17,11 +17,13 @@ import structlog
 
 logger = structlog.get_logger(__name__)
 
-# Patterns that indicate write operations
+# Patterns that indicate write, administrative, or side-effecting operations
 _WRITE_PATTERNS = re.compile(
-    r"\b(CREATE|DELETE|DETACH\s+DELETE|SET|MERGE|REMOVE)\b",
+    r"\b(CREATE|DELETE|DETACH|SET|MERGE|REMOVE|DROP|CALL|FOREACH|LOAD\s+CSV|APOC)\b",
     re.IGNORECASE,
 )
+
+_MAX_CYPHER_LENGTH = 2000
 
 # ── Module-level state (set by init_query_graph at startup) ──────
 
@@ -65,6 +67,11 @@ async def query_graph(*, cypher: str) -> list[dict[str, Any]]:
     Raises:
         ValueError: If the query contains write operations.
     """
+    if not cypher or len(cypher) > _MAX_CYPHER_LENGTH:
+        raise ValueError(
+            f"Cypher query length must be between 1 and {_MAX_CYPHER_LENGTH} characters."
+        )
+
     if _WRITE_PATTERNS.search(cypher):
         raise ValueError(
             f"Only read-only Cypher queries are allowed. "

@@ -19,6 +19,10 @@ from typing import AsyncIterator
 
 import structlog
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.requests import Request
+from starlette.responses import Response
 
 from src.api.middleware.errors import register_error_handlers
 from src.api.middleware.rate_limit import RateLimitMiddleware
@@ -167,9 +171,23 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     logger.info("shutdown_complete", elapsed_s=round(elapsed, 3))
 
 
+class SecurityHeadersMiddleware(BaseHTTPMiddleware):
+    """Attach baseline defensive HTTP security headers to all responses."""
+
+    async def dispatch(self, request: Request, call_next) -> Response:  # noqa: ANN001
+        response: Response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        if request.url.path.startswith("/api/"):
+            response.headers.setdefault("Cache-Control", "no-store")
+        return response
+
+
 def create_app() -> FastAPI:
     """Build and return a configured FastAPI application."""
     settings = get_settings()
+    cors_origins = settings.get_cors_origins()
 
     app = FastAPI(
         title="Multi-Agent RAG Platform",
@@ -181,9 +199,22 @@ def create_app() -> FastAPI:
         lifespan=lifespan,
     )
 
-    # --- Middleware (outermost first) ---
-    app.add_middleware(RequestIDMiddleware)
+    # --- Middleware (outermost added last in Starlette) ---
     app.add_middleware(RateLimitMiddleware)
+    app.add_middleware(SecurityHeadersMiddleware)
+    app.add_middleware(RequestIDMiddleware)
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=cors_origins,
+        allow_credentials=settings.CORS_ALLOW_CREDENTIALS,
+        allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+        allow_headers=[
+            "Content-Type",
+            "X-API-Key",
+            "X-User-Id",
+            "X-Request-ID",
+        ],
+    )
 
     # --- Exception handlers ---
     register_error_handlers(app, env=settings.ENV)

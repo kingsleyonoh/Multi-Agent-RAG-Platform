@@ -8,20 +8,23 @@ Usage::
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Query, Request
 
 import structlog
 
+from src.api.middleware.auth import require_api_key
+from src.lib.sanitize import sanitize_text
+
 logger = structlog.get_logger(__name__)
 
-router = APIRouter(tags=["graph"])
+router = APIRouter(tags=["graph"], dependencies=[Depends(require_api_key)])
 
 
 # ── Neo4j helpers ────────────────────────────────────────────────────
 
 async def _run_cypher(request: Request, query: str, params: dict | None = None) -> list[dict]:
     """Execute a Cypher query against the Neo4j driver on app.state."""
-    driver = request.app.state.neo4j_driver
+    driver = getattr(request.app.state, "neo4j_driver", None)
     if driver is None:
         return []
     try:
@@ -30,7 +33,7 @@ async def _run_cypher(request: Request, query: str, params: dict | None = None) 
             records = await result.data()
             return records
     except Exception as exc:
-        logger.warning("neo4j_query_error", error=str(exc))
+        logger.warning("neo4j_query_error", error=sanitize_text(str(exc)))
         return []
 
 
@@ -39,13 +42,13 @@ async def _run_cypher(request: Request, query: str, params: dict | None = None) 
 @router.get("/entities")
 async def list_entities(
     request: Request,
-    limit: int = 50,
-    entity_type: str | None = None,
+    limit: int = Query(default=50, ge=1, le=200),
+    entity_type: str | None = Query(default=None, max_length=64),
 ) -> dict:
     """List entities from the knowledge graph.
 
     Args:
-        limit: Maximum entities to return.
+        limit: Maximum entities to return (1-200).
         entity_type: Optional filter by entity type.
 
     Returns:
@@ -68,11 +71,16 @@ async def list_entities(
 
 
 @router.get("/related/{entity_id}")
-async def get_related(request: Request, entity_id: str) -> dict:
+async def get_related(
+    request: Request,
+    entity_id: str,
+    limit: int = Query(default=100, ge=1, le=500),
+) -> dict:
     """Get entity and its relationships.
 
     Args:
         entity_id: Entity value to look up.
+        limit: Maximum relationships to return (1-500).
 
     Returns:
         Dictionary with entity info and related entities.
@@ -80,8 +88,10 @@ async def get_related(request: Request, entity_id: str) -> dict:
     rows = await _run_cypher(
         request,
         "MATCH (e:Entity {value: $id})-[r]-(related) "
-        "RETURN e.value AS entity, type(r) AS rel, related.value AS related_value, related.type AS related_type",
-        {"id": entity_id},
+        "RETURN e.value AS entity, type(r) AS rel, "
+        "related.value AS related_value, related.type AS related_type "
+        "LIMIT $limit",
+        {"id": entity_id[:256], "limit": limit},
     )
 
     return {

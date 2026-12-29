@@ -1,14 +1,14 @@
 """Entity extraction for document ingestion.
 
 Extracts named entities (people, organisations, dates, concepts)
-from document chunks and provides a seam for upserting into Neo4j.
+from document chunks and provides a batched seam for upserting into Neo4j.
 
 Usage::
 
     from src.ingestion.entity_extractor import extract_entities, upsert_entities
 
     entities = extract_entities("Google and Microsoft partnered in 2024.")
-    upsert_entities(entities, document_id="doc_1")
+    await upsert_entities(entities, document_id="doc_1")
 """
 
 from __future__ import annotations
@@ -24,6 +24,8 @@ logger = structlog.get_logger(__name__)
 
 # Module-level Neo4j driver, wired at startup via init_entity_extractor().
 _neo4j_driver: AsyncDriver | None = None
+
+_UPSERT_BATCH_SIZE = 500
 
 
 def init_entity_extractor(neo4j_driver: AsyncDriver | None) -> None:
@@ -120,10 +122,11 @@ async def upsert_entities(
     entities: list[ExtractedEntity],
     document_id: str,
 ) -> None:
-    """Upsert extracted entities into Neo4j.
+    """Upsert extracted entities into Neo4j in batched UNWIND queries.
 
-    Creates Entity nodes and EXTRACTED_FROM relationships to the
-    source document.  Gracefully no-ops when Neo4j is unavailable.
+    Deduplicates entities and executes a single Cypher transaction per
+    batch (eliminates N+1 round-trips).  Gracefully no-ops when Neo4j
+    is unavailable.
 
     Args:
         entities: Entities to store.
@@ -132,11 +135,29 @@ async def upsert_entities(
     if not entities or _neo4j_driver is None:
         return
 
+    # Deduplicate by (type, value) while preserving order
+    unique_payloads: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
     for entity in entities:
-        await _run_cypher(
-            "MERGE (e:Entity {value: $value, type: $type}) "
-            "MERGE (d:Document {id: $doc_id}) "
-            "MERGE (e)-[:EXTRACTED_FROM]->(d)",
-            {"value": entity.value, "type": entity.type, "doc_id": document_id},
-        )
-    logger.info("entities_upserted", count=len(entities), doc=document_id[:12])
+        key = (entity.type, entity.value)
+        if key not in seen:
+            seen.add(key)
+            unique_payloads.append({"value": entity.value, "type": entity.type})
+
+    cypher = (
+        "MERGE (d:Document {id: $doc_id}) "
+        "WITH d "
+        "UNWIND $entities AS ent "
+        "MERGE (e:Entity {value: ent.value, type: ent.type}) "
+        "MERGE (e)-[:EXTRACTED_FROM]->(d)"
+    )
+
+    for idx in range(0, len(unique_payloads), _UPSERT_BATCH_SIZE):
+        batch = unique_payloads[idx : idx + _UPSERT_BATCH_SIZE]
+        await _run_cypher(cypher, {"doc_id": document_id, "entities": batch})
+
+    logger.info(
+        "entities_upserted",
+        count=len(unique_payloads),
+        doc=document_id[:12],
+    )

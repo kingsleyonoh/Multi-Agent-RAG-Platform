@@ -10,30 +10,31 @@ from __future__ import annotations
 
 import uuid
 
-from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel
+from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.api.dependencies import get_db_session
+from src.api.middleware.auth import require_api_key
 from src.db.models import Prompt
 
-router = APIRouter(tags=["prompts"])
+router = APIRouter(tags=["prompts"], dependencies=[Depends(require_api_key)])
 
 
 # ── request / response schemas ───────────────────────────────────────
 
 
 class CreatePromptRequest(BaseModel):
-    name: str
-    template: str
-    model_hint: str | None = None
+    name: str = Field(..., min_length=1, max_length=128)
+    template: str = Field(..., min_length=1, max_length=32000)
+    model_hint: str | None = Field(default=None, max_length=200)
 
 
 class UpdatePromptRequest(BaseModel):
-    template: str | None = None
+    template: str | None = Field(default=None, min_length=1, max_length=32000)
     is_active: bool | None = None
-    model_hint: str | None = None
+    model_hint: str | None = Field(default=None, max_length=200)
 
 
 # ── helpers ──────────────────────────────────────────────────────────
@@ -73,10 +74,11 @@ async def create_prompt(
 
 @router.get("")
 async def list_prompts(
+    limit: int = Query(default=100, ge=1, le=500),
     session: AsyncSession = Depends(get_db_session),
 ):
-    """Return all prompts."""
-    stmt = select(Prompt).order_by(Prompt.name)
+    """Return prompts up to *limit*."""
+    stmt = select(Prompt).order_by(Prompt.name).limit(limit)
     result = await session.execute(stmt)
     rows = result.scalars().all()
     return [_prompt_to_dict(p) for p in rows]

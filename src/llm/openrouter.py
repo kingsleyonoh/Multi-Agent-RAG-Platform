@@ -28,7 +28,11 @@ from tenacity import (
     wait_exponential,
 )
 
+from src.lib.sanitize import sanitize_text
+
 logger = structlog.get_logger(__name__)
+
+_LLM_HTTP_TIMEOUT = httpx.Timeout(connect=10.0, read=120.0, write=10.0, pool=10.0)
 
 
 def _is_retryable_error(error: BaseException) -> bool:
@@ -103,7 +107,10 @@ async def chat_completion(
     if tools:
         payload["tools"] = tools
 
-    async with httpx.AsyncClient(timeout=120.0) as client:
+    async with httpx.AsyncClient(
+        timeout=_LLM_HTTP_TIMEOUT,
+        follow_redirects=False,
+    ) as client:
         resp = await client.post(
             url,
             json=payload,
@@ -122,7 +129,11 @@ async def chat_completion(
     if resp.status_code >= 500:
         raise RuntimeError(f"LLM_PROVIDER_ERROR: Server error {resp.status_code}")
     if resp.status_code != 200:
-        logger.error("llm_api_error", status=resp.status_code, body=resp.text[:500])
+        logger.error(
+            "llm_api_error",
+            status=resp.status_code,
+            body=sanitize_text(resp.text[:300]),
+        )
         raise RuntimeError(f"LLM API failed with status {resp.status_code}")
 
     data = resp.json()

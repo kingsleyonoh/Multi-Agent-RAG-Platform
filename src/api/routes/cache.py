@@ -9,8 +9,9 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends
 
 from src.api.dependencies import get_semantic_cache
+from src.api.middleware.auth import require_api_key
 
-router = APIRouter(tags=["cache"])
+router = APIRouter(tags=["cache"], dependencies=[Depends(require_api_key)])
 
 
 # ── endpoint ─────────────────────────────────────────────────────────

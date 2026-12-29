@@ -18,6 +18,7 @@ Usage::
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from dataclasses import dataclass, field
 from typing import Any
@@ -74,6 +75,7 @@ from src.db.models import Conversation, Evaluation, Message
 from src.evaluation.harness import EvaluationHarness
 from src.guardrails.pipeline import run_input_guardrails, run_output_guardrails
 from src.ingestion.embedder import embed_texts
+from src.lib.sanitize import sanitize_error_message
 from src.llm.router import route_model
 from src.llm.streaming import format_sse, stream_chat_completion
 from src.memory.manager import MemoryManager
@@ -90,9 +92,9 @@ router = APIRouter(prefix="/api/chat", tags=["chat"])
 class ChatRequest(BaseModel):
     """Chat request payload (sync and streaming)."""
 
-    query: str
-    conversation_id: str | None = None
-    model: str | None = None
+    query: str = Field(..., min_length=1, max_length=8000)
+    conversation_id: str | None = Field(default=None, max_length=64)
+    model: str | None = Field(default=None, max_length=200)
     top_k: int = Field(default=10, ge=1, le=50)
 
 
@@ -300,7 +302,12 @@ async def _run_evaluation(
 
 
     harness = EvaluationHarness()
-    scores = harness.evaluate(query=query, response=response_text, chunks=chunks)
+    scores = await asyncio.to_thread(
+        harness.evaluate,
+        query=query,
+        response=response_text,
+        chunks=chunks,
+    )
 
     if message_id and db_engine:
         try:
@@ -403,7 +410,15 @@ async def sync_chat(
         tokens_out = exec_result.tokens_out
         cost_usd = exec_result.cost_usd
     except RuntimeError as exc:
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
+        env = getattr(settings, "ENV", "production")
+        raise HTTPException(
+            status_code=502,
+            detail=sanitize_error_message(
+                exc,
+                env=env,
+                fallback="Upstream LLM service failed.",
+            ),
+        ) from exc
 
     # Output guardrails (informational — don't block)
     out_guard = run_output_guardrails(
